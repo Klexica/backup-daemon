@@ -19,6 +19,8 @@ import argparse
 import logging
 import sys
 import tomllib
+import os
+import subprocess
 from datetime import date
 from pathlib import Path
 
@@ -140,45 +142,66 @@ def run_startup(config: dict, logger: logging.Logger) -> None:
     state_dir  = Path(config["state_dir"])
     pending    = queue.load(state_dir)
 
-    if not pending:
-        logger.info("No queued jobs — nothing to do at startup.")
-        return
+    # ------------------------------------------------------------------ #
+    # 1. Process Offline Queue (Only if there are actually pending jobs)
+    # ------------------------------------------------------------------ #
+    if pending:
+        logger.info("Queued jobs to process: %s", ", ".join(pending))
 
-    logger.info("Queued jobs to process: %s", ", ".join(pending))
-
-    if not _share_reachable(samba_root):
-        logger.warning(
-            "Share still unreachable at startup — queue preserved: %s", samba_root
-        )
-        notify_failure(
-            "BackupDaemon — Share Still Unreachable",
-            f"Queued jobs could not run: {', '.join(pending)}. Will retry next startup.",
-        )
-        return
-
-    job_map = {j["name"]: j for j in config["jobs"]}
-
-    for name in pending:
-        job = job_map.get(name)
-        if job is None:
-            logger.warning("Queued job '%s' not in config — removing", name)
-            queue.remove(state_dir, name)
-            continue
-
-        result = take_snapshot(job, samba_root)
-        if result:
-            change_detect.save_state(job, state_dir)
-            queue.remove(state_dir, name)
-            logger.info("[%s] Startup queue backup complete", name)
-        else:
-            notify_failure(
-                "BackupDaemon — Startup Backup Failed",
-                f"Job '{name}' failed again at startup. Check the log.",
+        if not _share_reachable(samba_root):
+            logger.warning(
+                "Share still unreachable at startup — queue preserved: %s", samba_root
             )
-            logger.warning("[%s] Startup backup failed — stays in queue", name)
+            notify_failure(
+                "BackupDaemon — Share Still Unreachable",
+                f"Queued jobs could not run: {', '.join(pending)}. Will retry next startup.",
+            )
+            # We use return here because if the share is dead, robocopy sync will fail too
+            return
 
-    logger.info("Startup queue drain complete.")
+        job_map = {j["name"]: j for j in config["jobs"]}
 
+        for name in pending:
+            job = job_map.get(name)
+            if job is None:
+                logger.warning("Queued job '%s' not in config — removing", name)
+                queue.remove(state_dir, name)
+                continue
+
+            result = take_snapshot(job, samba_root)
+            if result:
+                change_detect.save_state(job, state_dir)
+                queue.remove(state_dir, name)
+                logger.info("[%s] Startup queue backup complete", name)
+            else:
+                notify_failure(
+                    "BackupDaemon — Startup Backup Failed",
+                    f"Job '{name}' failed again at startup. Check the log.",
+                )
+                logger.warning("[%s] Startup backup failed — stays in queue", name)
+
+        logger.info("Startup queue drain complete.")
+    else:
+        logger.info("No queued jobs to process.")
+
+    # ------------------------------------------------------------------ #
+    # 2. Login Synchronization Pass (Runs every single time you boot)
+    # ------------------------------------------------------------------ #
+    logger.info("Starting login synchronization pass...")
+    local_buffer = config.get("local_buffer")
+
+    # Fix: Use your custom _share_reachable method instead of os.path.exists
+    if _share_reachable(samba_root):
+        logger.info("Server detected. Syncing remote warm buffer to local storage...")
+
+        # /XO skips older files, /R:0 prevents hanging on network drops, /W:0 removes wait times
+        cmd = ["robocopy", samba_root, local_buffer, "/E", "/XO", "/R:0", "/W:0"]
+
+        # Robocopy uses non-zero exit codes for success, so we ignore standard error checks
+        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        logger.info("Local warm buffer mirror sync complete.")
+    else:
+        logger.warning("Server unreachable at login. Skipping warm buffer sync pass.")
 
 # ------------------------------------------------------------------ #
 #  Entry point
