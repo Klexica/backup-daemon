@@ -64,7 +64,7 @@ def _load_config(config_path: Path) -> dict:
         if key not in config:
             sys.exit(f"Config missing required key: '{key}'")
     for job in config["jobs"]:
-        for field in ("name", "source", "files", "keep"):
+        for field in ("name", "source", "files"):
             if field not in job:
                 sys.exit(f"Job '{job.get('name', '?')}' missing required field: '{field}'")
         job.setdefault("detect", "mtime")
@@ -104,16 +104,23 @@ def run_shutdown(config: dict, logger: logging.Logger) -> None:
     for job in jobs:
         name = job["name"]
 
-        needs_backup = force_all or change_detect.has_changed(job, state_dir)
+        changed = change_detect.has_changed(job, state_dir)
+        needs_backup = force_all or changed
         if not needs_backup:
             continue
+
+        # Monthly snapshots get a label so you can tell at a glance
+        # whether that month's backup actually had new content
+        label = None
+        if force_all:
+            label = "C" if changed else "U"
 
         if not reachable:
             queue.add(state_dir, name)
             logger.info("[%s] Queued — share unavailable", name)
             continue
 
-        result = take_snapshot(job, samba_root)
+        result = take_snapshot(job, samba_root, label=label)
         if result:
             change_detect.save_state(job, state_dir)
             queue.remove(state_dir, name)
