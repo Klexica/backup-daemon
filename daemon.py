@@ -1,16 +1,13 @@
 """
-daemon.py — BackupDaemon entry point
+daemon.py — BackupDaemon backup logic
 
-Two modes, both invoked by Windows Task Scheduler (no long-running process):
+Contains run_shutdown() and run_startup() which are called by service.py
+(the Windows Service) for normal operation.
 
-  --shutdown   Called at PC shutdown.
-               For each job: if files changed -> snapshot.
-               If share unreachable -> queue job for next startup.
-               Monthly forced backup (1st of month) snapshots all jobs regardless.
+Can also be invoked directly for testing without installing the service:
 
-  --startup    Called at PC startup/login.
-               Drains the queue: backs up any jobs that were queued
-               because the share was unreachable at last shutdown.
+  --shutdown   Runs the shutdown backup pass and exits.
+  --startup    Drains the queue and exits.
 
 Usage:
     python daemon.py --shutdown
