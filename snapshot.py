@@ -178,6 +178,7 @@ def _get_password(job_name: str) -> str | None:
 def _collect_files(job: dict, source: Path) -> list[tuple[Path, Path]]:
     results: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
+    exclude = job.get("exclude", [])
 
     for entry in job["files"]:
         candidate = source / entry
@@ -189,10 +190,25 @@ def _collect_files(job: dict, source: Path) -> list[tuple[Path, Path]]:
         for abs_path in paths:
             if abs_path in seen:
                 continue
+            if _is_excluded(abs_path, source, exclude):
+                continue
             seen.add(abs_path)
             results.append((abs_path, abs_path.relative_to(source)))
 
     return results
+
+
+def _is_excluded(abs_path: Path, source: Path, exclude: list[str]) -> bool:
+    # Match against the relative path from source using forward slashes.
+    # A pattern like "node_modules" excludes any folder/file with that name
+    # anywhere in the tree. Glob patterns like "*.pyc" also work.
+    rel = abs_path.relative_to(source)
+    for pattern in exclude:
+        if rel.match(pattern):
+            return True
+        if any(part == pattern for part in rel.parts):
+            return True
+    return False
 
 
 def _ensure_dir(path: Path) -> bool:

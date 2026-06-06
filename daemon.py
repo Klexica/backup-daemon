@@ -27,7 +27,7 @@ from datetime import date
 from pathlib import Path
 
 import change_detect
-import queue
+import job_queue as queue
 from notify import notify_failure
 from snapshot import take_snapshot
 
