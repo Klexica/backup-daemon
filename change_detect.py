@@ -38,7 +38,7 @@ def has_changed(job: dict, state_dir: Path) -> bool:
         _log_diff(job["name"], saved, current)
         return True
 
-    logger.info("[%s] No changes detected — skipping", job["name"])
+    logger.info("[%s] No changes detected", job["name"])
     return False
 
 

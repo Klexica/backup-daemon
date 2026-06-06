@@ -1,17 +1,19 @@
 """
 daemon.py — BackupDaemon backup logic
 
-Contains run_shutdown() and run_startup() which are called by service.py
-(the Windows Service) for normal operation.
+Contains run_shutdown(), run_startup(), and run_monthly() which are called
+by service.py (the Windows Service) or Task Scheduler for normal operation.
 
 Can also be invoked directly for testing without installing the service:
 
   --shutdown   Runs the shutdown backup pass and exits.
   --startup    Drains the queue and exits.
+  --monthly    Forces a snapshot of all jobs regardless of changes and exits.
 
 Usage:
     python daemon.py --shutdown
     python daemon.py --startup
+    python daemon.py --monthly
     python daemon.py --shutdown --config path/to/config.toml
 """
 
@@ -67,7 +69,7 @@ def _load_config(config_path: Path) -> dict:
             if field not in job:
                 sys.exit(f"Job '{job.get('name', '?')}' missing required field: '{field}'")
         job.setdefault("detect", "mtime")
-    config.setdefault("monthly_forced", True)
+        job.setdefault("monthly_only", False)
     return config
 
 
@@ -87,11 +89,6 @@ def run_shutdown(config: dict, logger: logging.Logger) -> None:
     state_dir  = Path(config["state_dir"])
     jobs       = config["jobs"]
     reachable  = _share_reachable(samba_root)
-    today      = date.today()
-    force_all  = config["monthly_forced"] and today.day == 1
-
-    if force_all:
-        logger.info("Monthly forced backup — snapshotting all jobs regardless of changes")
 
     if not reachable:
         logger.warning("Samba share not reachable: %s", samba_root)
@@ -101,36 +98,76 @@ def run_shutdown(config: dict, logger: logging.Logger) -> None:
         )
 
     for job in jobs:
+        if job.get("monthly_only", False):
+            continue
+
         name = job["name"]
 
         changed = change_detect.has_changed(job, state_dir)
-        needs_backup = force_all or changed
-        if not needs_backup:
+        if not changed:
             continue
-
-        # Monthly snapshots get a label so you can tell at a glance
-        # whether that month's backup actually had new content
-        label = None
-        if force_all:
-            label = "C" if changed else "U"
 
         if not reachable:
             queue.add(state_dir, name)
             logger.info("[%s] Queued — share unavailable", name)
             continue
 
-        result = take_snapshot(job, samba_root, label=label)
+        result = take_snapshot(job, samba_root)
         if result:
             change_detect.save_state(job, state_dir)
             queue.remove(state_dir, name)
         else:
             queue.add(state_dir, name)
             notify_failure(
-                f"BackupDaemon — Snapshot Failed",
+                "BackupDaemon — Snapshot Failed",
                 f"Job '{name}' failed to back up. Queued for next startup. Check the log.",
             )
 
     logger.info("Shutdown backup pass complete.")
+
+
+# ------------------------------------------------------------------ #
+#  Monthly handler
+# ------------------------------------------------------------------ #
+
+def run_monthly(config: dict, logger: logging.Logger) -> None:
+    """
+    Forced snapshot of every job regardless of change detection.
+    Called by Windows Task Scheduler on the 1st of each month.
+    Snapshots are labelled _C (content changed) or _U (unchanged)
+    so you can tell at a glance whether the month had new content.
+    """
+    samba_root = config["samba_root"]
+    state_dir  = Path(config["state_dir"])
+    jobs       = config["jobs"]
+    reachable  = _share_reachable(samba_root)
+
+    logger.info("Monthly forced backup — snapshotting all jobs regardless of changes")
+
+    if not reachable:
+        logger.warning("Samba share not reachable: %s", samba_root)
+        notify_failure(
+            "BackupDaemon — Monthly Backup Failed",
+            f"Could not reach {samba_root} for monthly backup. Try running manually.",
+        )
+        return
+
+    for job in jobs:
+        name    = job["name"]
+        changed = change_detect.has_changed(job, state_dir)
+        label   = "C" if changed else "U"
+
+        result = take_snapshot(job, samba_root, label=label)
+        if result:
+            change_detect.save_state(job, state_dir)
+            queue.remove(state_dir, name)
+        else:
+            notify_failure(
+                "BackupDaemon — Monthly Snapshot Failed",
+                f"Job '{name}' failed during monthly backup. Check the log.",
+            )
+
+    logger.info("Monthly backup pass complete.")
 
 
 # ------------------------------------------------------------------ #
@@ -156,7 +193,6 @@ def run_startup(config: dict, logger: logging.Logger) -> None:
                 "BackupDaemon — Share Still Unreachable",
                 f"Queued jobs could not run: {', '.join(pending)}. Will retry next startup.",
             )
-            # We use return here because if the share is dead, robocopy sync will fail too
             return
 
         job_map = {j["name"]: j for j in config["jobs"]}
@@ -190,18 +226,14 @@ def run_startup(config: dict, logger: logging.Logger) -> None:
     logger.info("Starting login synchronization pass...")
     local_buffer = config.get("local_buffer")
 
-    # Fix: Use your custom _share_reachable method instead of os.path.exists
     if _share_reachable(samba_root):
         logger.info("Server detected. Syncing remote warm buffer to local storage...")
-
-        # /XO skips older files, /R:0 prevents hanging on network drops, /W:0 removes wait times
         cmd = ["robocopy", samba_root, local_buffer, "/E", "/XO", "/R:0", "/W:0"]
-
-        # Robocopy uses non-zero exit codes for success, so we ignore standard error checks
         subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         logger.info("Local warm buffer mirror sync complete.")
     else:
         logger.warning("Server unreachable at login. Skipping warm buffer sync pass.")
+
 
 # ------------------------------------------------------------------ #
 #  Entry point
@@ -216,6 +248,7 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--shutdown", action="store_true")
     mode.add_argument("--startup",  action="store_true")
+    mode.add_argument("--monthly",  action="store_true")
     args = parser.parse_args()
 
     config = _load_config(Path(args.config))
@@ -226,6 +259,8 @@ def main() -> None:
         run_shutdown(config, logger)
     elif args.startup:
         run_startup(config, logger)
+    elif args.monthly:
+        run_monthly(config, logger)
 
 
 if __name__ == "__main__":

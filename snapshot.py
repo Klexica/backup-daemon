@@ -1,9 +1,17 @@
 """
-snapshot.py — Snapshot engine (file-targeted, optionally compressed)
+snapshot.py — Snapshot engine (file-targeted, optionally compressed/encrypted)
 
 Collects files matched by job['files'] entries (folder paths or globs),
 writes them as either a timestamped folder or a .zip on the Samba share.
 No pruning — snapshots accumulate indefinitely. Clean up manually.
+
+Encryption:
+    Set encrypt = true in a job's config to enable AES-256 zip encryption.
+    Requires compress = true (can't encrypt an uncompressed folder snapshot).
+    Password is read from Windows Credential Manager at runtime via keyring.
+    Store it once with:
+        cmdkey /add:BackupDaemon /user:ssh_backup /pass:yourpassword
+    Requires: pip install pyzipper keyring
 """
 
 import logging
@@ -19,13 +27,10 @@ def take_snapshot(job: dict, samba_root: str, label: str | None = None) -> Path 
     """
     Copy/zip matched files from job['source'] into a timestamped snapshot.
 
-    compress = false (default):  <dest_root>/Snapshot_<timestamp>[_<label>]/
-    compress = true:             <dest_root>/Snapshot_<timestamp>[_<label>].zip
-
-    label is appended when provided, e.g.:
-        Snapshot_2025-06-01_22-14-03_monthly_changed.zip
-        Snapshot_2025-06-01_22-14-03_monthly_unchanged.zip
-        Snapshot_2025-06-08_21-55-12.zip   <- regular, no label
+    compress = false:  <dest_root>/Snapshot_<timestamp>[_<label>]/
+    compress = true:   <dest_root>/Snapshot_<timestamp>[_<label>].zip
+    encrypt  = true:   same as compress=true but AES-256 encrypted
+                       (encrypt implies compress, falls back if no password found)
 
     Returns the snapshot Path on success, None on failure.
     """
@@ -34,6 +39,7 @@ def take_snapshot(job: dict, samba_root: str, label: str | None = None) -> Path 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     stem      = f"Snapshot_{timestamp}" + (f"_{label}" if label else "")
     compress  = job.get("compress", False)
+    encrypt   = job.get("encrypt", False)
 
     if not source.exists():
         logger.error("[%s] Source path does not exist: %s", job["name"], source)
@@ -48,7 +54,18 @@ def take_snapshot(job: dict, samba_root: str, label: str | None = None) -> Path 
         logger.warning("[%s] No files matched — snapshot skipped", job["name"])
         return None
 
-    if compress:
+    if encrypt:
+        password = _get_password(job["name"])
+        if password:
+            return _write_zip_encrypted(job, matched, dest_root, stem, password)
+        else:
+            logger.warning(
+                "[%s] encrypt=true but no password found in Credential Manager — "
+                "falling back to unencrypted zip",
+                job["name"],
+            )
+            return _write_zip(job, matched, dest_root, stem)
+    elif compress:
         return _write_zip(job, matched, dest_root, stem)
     else:
         return _write_folder(job, matched, dest_root, stem)
@@ -57,6 +74,40 @@ def take_snapshot(job: dict, samba_root: str, label: str | None = None) -> Path 
 # ------------------------------------------------------------------ #
 #  Writers
 # ------------------------------------------------------------------ #
+
+def _write_zip_encrypted(
+    job: dict, matched: list, dest_root: Path, stem: str, password: str
+) -> Path | None:
+    try:
+        import pyzipper
+    except ImportError:
+        logger.error(
+            "[%s] pyzipper not installed — run: pip install pyzipper", job["name"]
+        )
+        return None
+
+    dest_zip = dest_root / f"{stem}.zip"
+    try:
+        with pyzipper.AESZipFile(
+            dest_zip, "w",
+            compression=pyzipper.ZIP_DEFLATED,
+            encryption=pyzipper.WZ_AES,
+        ) as zf:
+            zf.setpassword(password.encode())
+            for abs_src, rel in matched:
+                zf.write(abs_src, arcname=str(rel))
+
+        size_kb = dest_zip.stat().st_size // 1024
+        logger.info(
+            "[%s] Encrypted snapshot complete: %d file(s), %d KB → %s",
+            job["name"], len(matched), size_kb, dest_zip.name,
+        )
+    except Exception as e:
+        logger.error("[%s] Encrypted snapshot failed: %s", job["name"], e)
+        dest_zip.unlink(missing_ok=True)
+        return None
+    return dest_zip
+
 
 def _write_zip(job: dict, matched: list, dest_root: Path, stem: str) -> Path | None:
     dest_zip = dest_root / f"{stem}.zip"
@@ -92,6 +143,32 @@ def _write_folder(job: dict, matched: list, dest_root: Path, stem: str) -> Path 
         shutil.rmtree(dest_folder, ignore_errors=True)
         return None
     return dest_folder
+
+
+# ------------------------------------------------------------------ #
+#  Credential Manager
+# ------------------------------------------------------------------ #
+
+def _get_password(job_name: str) -> str | None:
+    """
+    Retrieve the encryption password from Windows Credential Manager.
+    Stored under service='BackupDaemon', username='ssh_backup'.
+
+    To store: cmdkey /add:BackupDaemon /user:ssh_backup /pass:yourpassword
+    """
+    try:
+        import keyring
+        password = keyring.get_password("BackupDaemon", "ssh_backup")
+        if password:
+            return password
+        logger.warning(
+            "[%s] No credential found in Credential Manager for BackupDaemon/ssh_backup",
+            job_name,
+        )
+        return None
+    except Exception as e:
+        logger.error("[%s] Failed to read from Credential Manager: %s", job_name, e)
+        return None
 
 
 # ------------------------------------------------------------------ #
