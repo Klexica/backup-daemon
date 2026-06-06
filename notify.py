@@ -1,10 +1,8 @@
 """
 notify.py — Windows toast notifications via PowerShell.
 
-No third-party dependencies. Shells out to PowerShell's
-Windows.UI.Notifications WinRT API, which is available on
-Windows 10 and later with no extra setup.
-
+Uses the Windows PowerShell app ID which is always registered,
+avoiding the need to register a custom app in the Start Menu.
 Only call this on failure — success is silent.
 """
 
@@ -13,7 +11,9 @@ import subprocess
 
 logger = logging.getLogger(__name__)
 
-APP_ID = "BackupDaemon"
+# Using PowerShell's app ID since it's always registered in Windows.
+# Custom app IDs require Start Menu registration which is overkill here.
+APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
 
 
 def notify_failure(title: str, message: str) -> None:
@@ -22,26 +22,15 @@ def notify_failure(title: str, message: str) -> None:
 
 
 def _toast(title: str, message: str) -> None:
-    # Escape single quotes for PowerShell string interpolation
-    title   = title.replace("'", "\\'")
-    message = message.replace("'", "\\'")
+    # Escape XML special characters to avoid breaking the toast XML
+    title   = _xml_escape(title)
+    message = _xml_escape(message)
 
-    # PowerShell script that fires a toast using WinRT via Add-Type
     ps = f"""
-$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
-$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null
 
-$template = @'
-<toast>
-  <visual>
-    <binding template="ToastGeneric">
-      <text>{title}</text>
-      <text>{message}</text>
-    </binding>
-  </visual>
-</toast>
-'@
-
+$template = '<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{message}</text></binding></visual></toast>'
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml($template)
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
@@ -52,9 +41,18 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
         subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
             timeout=10,
-            check=False,        # don't raise on non-zero exit — notification failing
-            capture_output=True, # shouldn't break the backup process
+            check=False,
+            capture_output=True,
         )
     except Exception as e:
-        # Notification failure should never crash the backup
         logger.warning("Toast notification failed to send: %s", e)
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&apos;")
+    )
